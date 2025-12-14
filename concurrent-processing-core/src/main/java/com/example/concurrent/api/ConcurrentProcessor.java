@@ -5,13 +5,18 @@ import com.example.concurrent.observability.MetricsCollector;
 import com.example.concurrent.observability.SpanContext;
 import com.example.concurrent.observability.TraceContextPropagator;
 import com.example.concurrent.partition.PartitionCoordinator;
+import com.example.concurrent.partition.PartitionExecutor;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeoutException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.stream.Collectors;
 
 /**
  * Main entry point for concurrent request processing.
@@ -25,15 +30,13 @@ import org.slf4j.LoggerFactory;
  */
 public class ConcurrentProcessor<Req, ReqLine, RepLine> {
 
-    private static final Logger log = LoggerFactory.getLogger(
-            ConcurrentProcessor.class);
+    private static final Logger log = LoggerFactory.getLogger(ConcurrentProcessor.class);
 
     private final ProcessingConfig<Req, ReqLine, RepLine> config;
     private final BoundedExecutorService executor;
     private final PartitionCoordinator<ReqLine, RepLine> coordinator;
 
-    private ConcurrentProcessor(
-            ProcessingConfig<Req, ReqLine, RepLine> config) {
+    private ConcurrentProcessor(ProcessingConfig<Req, ReqLine, RepLine> config) {
         this.config = config;
         this.executor = new BoundedExecutorService(
                 config.getThreadFactory(),
@@ -72,12 +75,8 @@ public class ConcurrentProcessor<Req, ReqLine, RepLine> {
         }
 
         // Start observability
-        TraceContextPropagator tracePropagator = config
-                .getObservability()
-                .getTracePropagator();
-        MetricsCollector metrics = config
-                .getObservability()
-                .getMetricsCollector();
+        TraceContextPropagator tracePropagator = config.getObservability().getTracePropagator();
+        MetricsCollector metrics = config.getObservability().getMetricsCollector();
         SpanContext requestSpan = tracePropagator.startRequestSpan(requestId);
 
         try (AutoCloseable scope = requestSpan.makeCurrent()) {
@@ -85,67 +84,100 @@ public class ConcurrentProcessor<Req, ReqLine, RepLine> {
             requestSpan.addAttribute("request.lines", requestLines.size());
 
             // Process partitions
-            List<RepLine> replyLines = coordinator.processPartitions(
-                    requestLines,
+            List<PartitionExecutor.IndexedResult<RepLine>> results = coordinator.processPartitions(requestLines,
                     requestSpan);
 
+            // Extract reply lines and calculate success metrics
+            // Sort results by original index and extract reply lines
+            List<RepLine> replyLines = results
+                    .stream()
+                    .sorted(
+                            Comparator.comparingInt(PartitionExecutor.IndexedResult::index))
+                    .map(PartitionExecutor.IndexedResult::reply)
+                    .collect(Collectors.toList());
+
+            int successCount = (int) results.stream()
+                    .filter(PartitionExecutor.IndexedResult::isSuccess)
+                    .count();
+            int failedCount = (int) results.stream()
+                    .filter(r -> !r.isSuccess() && !r.isTimeout())
+                    .count();
+            int timedOutCount = (int) results.stream()
+                    .filter(PartitionExecutor.IndexedResult::isTimeout)
+                    .count();
+
             // Calculate metrics
-            Duration duration = Duration.ofMillis(
-                    System.currentTimeMillis() - startTime);
-            ProcessingResult.ProcessingMetrics processingMetrics = calculateMetrics(
+            Duration duration = Duration.ofMillis(System.currentTimeMillis() - startTime);
+            ProcessingResult.ProcessingMetrics processingMetrics = new ProcessingResult.ProcessingMetrics(
                     requestLines.size(),
-                    replyLines.size(),
+                    successCount,
+                    failedCount,
+                    timedOutCount,
+                    0, // partition count - would need tracking
                     duration);
 
             metrics.recordRequestDuration(duration.toMillis());
             requestSpan.setStatus(SpanContext.SpanStatus.OK);
 
-            /*
-             * TODO: This is not correct; presence of the same number of lines in the
-             * request and reply does not mean every line was successfully processed
-             */
-            boolean allSuccessful = replyLines.size() == requestLines.size();
-            log.debug(
-                    "Completed processing for request {} in {}ms",
-                    requestId,
-                    duration.toMillis());
+            boolean allSuccessful = successCount == requestLines.size();
+            log.debug("Completed processing for request {} in {}ms (success: {}/{})",
+                    requestId, duration.toMillis(), successCount, requestLines.size());
 
-            return allSuccessful
-                    ? ProcessingResult.success(replyLines, processingMetrics)
-                    : ProcessingResult.partial(
-                            replyLines,
-                            processingMetrics,
-                            false);
+            return allSuccessful ? ProcessingResult.success(replyLines, processingMetrics)
+                    : ProcessingResult.partial(replyLines, processingMetrics, false);
+
         } catch (TimeoutException e) {
             log.warn("Request {} timed out", requestId, e);
             requestSpan.recordException(e);
             requestSpan.setStatus(SpanContext.SpanStatus.ERROR);
 
             // Return partial results with timeout flag
-            Duration duration = Duration.ofMillis(
-                    System.currentTimeMillis() - startTime);
-            ProcessingResult.ProcessingMetrics processingMetrics = calculateMetrics(requestLines.size(), 0, duration);
+            Duration duration = Duration.ofMillis(System.currentTimeMillis() - startTime);
 
-            return ProcessingResult.partial(List.of(), processingMetrics, true);
+            // Create timeout results for all unprocessed lines
+            List<RepLine> timeoutReplies = requestLines.stream()
+                    .map(line -> config.getErrorMapper().apply(line, e))
+                    .toList();
+
+            ProcessingResult.ProcessingMetrics processingMetrics = new ProcessingResult.ProcessingMetrics(
+                    requestLines.size(),
+                    0,
+                    0,
+                    requestLines.size(),
+                    0,
+                    duration);
+
+            return ProcessingResult.partial(timeoutReplies, processingMetrics, true);
+
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.error("Request {} was interrupted", requestId, e);
             requestSpan.recordException(e);
             requestSpan.setStatus(SpanContext.SpanStatus.ERROR);
 
-            Duration duration = Duration.ofMillis(
-                    System.currentTimeMillis() - startTime);
-            ProcessingResult.ProcessingMetrics processingMetrics = calculateMetrics(requestLines.size(), 0, duration);
+            Duration duration = Duration.ofMillis(System.currentTimeMillis() - startTime);
 
-            return ProcessingResult.partial(
-                    List.of(),
-                    processingMetrics,
-                    false);
+            // Create error results for all lines
+            List<RepLine> errorReplies = requestLines.stream()
+                    .map(line -> config.getErrorMapper().apply(line, e))
+                    .toList();
+
+            ProcessingResult.ProcessingMetrics processingMetrics = new ProcessingResult.ProcessingMetrics(
+                    requestLines.size(),
+                    0,
+                    requestLines.size(),
+                    0,
+                    0,
+                    duration);
+
+            return ProcessingResult.partial(errorReplies, processingMetrics, false);
+
         } catch (Exception e) {
             log.error("Unexpected error processing request {}", requestId, e);
             requestSpan.recordException(e);
             requestSpan.setStatus(SpanContext.SpanStatus.ERROR);
             throw new ProcessingException("Failed to process request", e);
+
         } finally {
             requestSpan.end();
         }
@@ -184,29 +216,10 @@ public class ConcurrentProcessor<Req, ReqLine, RepLine> {
         return ProcessingResult.success(List.of(), metrics);
     }
 
-    private ProcessingResult.ProcessingMetrics calculateMetrics(
-            int totalLines,
-            int processedLines,
-            Duration duration) {
-        int successfulLines = processedLines;
-        int failedLines = 0; // Would need more tracking for accurate count
-        int timedOutLines = totalLines - processedLines;
-        int partitions = 0; // Would need tracking
-
-        return new ProcessingResult.ProcessingMetrics(
-                totalLines,
-                successfulLines,
-                failedLines,
-                timedOutLines,
-                partitions,
-                duration);
-    }
-
     /**
      * Exception thrown when processing fails unexpectedly.
      */
     public static class ProcessingException extends RuntimeException {
-
         public ProcessingException(String message, Throwable cause) {
             super(message, cause);
         }

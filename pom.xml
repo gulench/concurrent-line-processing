@@ -17,6 +17,7 @@
     <modules>
         <module>concurrent-processing-core</module>
         <module>concurrent-processing-spring</module>
+        <module>usage-spring</module>
     </modules>
 
     <properties>
@@ -66,5 +67,15 @@
                 </configuration>
             </plugin>
         </plugins>
+
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                    <version>${spring-boot.version}</version>
+                </plugin>
+            </plugins>
+        </pluginManagement>
     </build>
 </project>

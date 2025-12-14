@@ -1,6 +1,5 @@
 package com.example.concurrent.config;
 
-import java.time.Duration;
 import java.util.Objects;
 
 /**
