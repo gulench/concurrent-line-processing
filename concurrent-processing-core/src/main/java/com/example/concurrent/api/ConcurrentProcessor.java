@@ -15,8 +15,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.TimeoutException;
-import java.util.stream.Collectors;
 
 /**
  * Main entry point for concurrent request processing.
@@ -39,7 +37,7 @@ public class ConcurrentProcessor<Req, ReqLine, RepLine> {
     private ConcurrentProcessor(ProcessingConfig<Req, ReqLine, RepLine> config) {
         this.config = config;
         this.executor = new BoundedExecutorService(
-                config.getThreadFactory(),
+                config.getExecutor(),
                 config.getConcurrency().getSystemLevel(),
                 config.getConcurrency().getBackpressure());
         this.coordinator = new PartitionCoordinator<>(config, executor);
@@ -83,18 +81,18 @@ public class ConcurrentProcessor<Req, ReqLine, RepLine> {
             requestSpan.addAttribute("request.id", requestId);
             requestSpan.addAttribute("request.lines", requestLines.size());
 
-            // Process partitions
-            List<PartitionExecutor.IndexedResult<RepLine>> results = coordinator.processPartitions(requestLines,
-                    requestSpan);
+            // Process partitions (returns partial results on timeout)
+            PartitionCoordinator.PartitionProcessingResult<RepLine> processingResult = coordinator
+                    .processPartitions(requestLines, requestSpan);
+
+            List<PartitionExecutor.IndexedResult<RepLine>> results = processingResult.getResults();
 
             // Extract reply lines and calculate success metrics
-            // Sort results by original index and extract reply lines
-            List<RepLine> replyLines = results
-                    .stream()
-                    .sorted(
-                            Comparator.comparingInt(PartitionExecutor.IndexedResult::index))
+            List<RepLine> replyLines = results.stream()
+                    // CHECK: Sort results by original index and extract reply lines
+                    .sorted(Comparator.comparingInt(PartitionExecutor.IndexedResult::index))
                     .map(PartitionExecutor.IndexedResult::reply)
-                    .collect(Collectors.toList());
+                    .toList();
 
             int successCount = (int) results.stream()
                     .filter(PartitionExecutor.IndexedResult::isSuccess)
@@ -117,41 +115,24 @@ public class ConcurrentProcessor<Req, ReqLine, RepLine> {
                     duration);
 
             metrics.recordRequestDuration(duration.toMillis());
-            requestSpan.setStatus(SpanContext.SpanStatus.OK);
 
             boolean allSuccessful = successCount == requestLines.size();
-            log.debug("Completed processing for request {} in {}ms (success: {}/{})",
-                    requestId, duration.toMillis(), successCount, requestLines.size());
+            boolean timedOut = processingResult.isTimedOut();
 
-            return allSuccessful ? ProcessingResult.success(replyLines, processingMetrics)
-                    : ProcessingResult.partial(replyLines, processingMetrics, false);
+            if (allSuccessful) {
+                requestSpan.setStatus(SpanContext.SpanStatus.OK);
+                log.debug("Completed processing for request {} in {}ms (all successful)",
+                        requestId, duration.toMillis());
+                return ProcessingResult.success(replyLines, processingMetrics);
+            } else {
+                requestSpan.setStatus(SpanContext.SpanStatus.ERROR);
+                log.debug("Completed processing for request {} in {}ms (success: {}/{}, timedOut: {})",
+                        requestId, duration.toMillis(), successCount, requestLines.size(), timedOut);
+                return ProcessingResult.partial(replyLines, processingMetrics, timedOut);
+            }
 
-        } catch (TimeoutException e) {
-            log.warn("Request {} timed out", requestId, e);
-            requestSpan.recordException(e);
-            requestSpan.setStatus(SpanContext.SpanStatus.ERROR);
-
-            // Return partial results with timeout flag
-            Duration duration = Duration.ofMillis(System.currentTimeMillis() - startTime);
-
-            // Create timeout results for all unprocessed lines
-            List<RepLine> timeoutReplies = requestLines.stream()
-                    .map(line -> config.getErrorMapper().apply(line, e))
-                    .toList();
-
-            ProcessingResult.ProcessingMetrics processingMetrics = new ProcessingResult.ProcessingMetrics(
-                    requestLines.size(),
-                    0,
-                    0,
-                    requestLines.size(),
-                    0,
-                    duration);
-
-            return ProcessingResult.partial(timeoutReplies, processingMetrics, true);
-
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.error("Request {} was interrupted", requestId, e);
+        } catch (Exception e) {
+            log.error("Unexpected error processing request {}", requestId, e);
             requestSpan.recordException(e);
             requestSpan.setStatus(SpanContext.SpanStatus.ERROR);
 
@@ -171,12 +152,6 @@ public class ConcurrentProcessor<Req, ReqLine, RepLine> {
                     duration);
 
             return ProcessingResult.partial(errorReplies, processingMetrics, false);
-
-        } catch (Exception e) {
-            log.error("Unexpected error processing request {}", requestId, e);
-            requestSpan.recordException(e);
-            requestSpan.setStatus(SpanContext.SpanStatus.ERROR);
-            throw new ProcessingException("Failed to process request", e);
 
         } finally {
             requestSpan.end();

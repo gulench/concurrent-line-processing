@@ -1,11 +1,14 @@
 package com.example.concurrent.api;
 
+import com.example.concurrent.config.BackpressureStrategy;
 import com.example.concurrent.config.ConcurrencyConfig;
 import com.example.concurrent.config.ErrorHandlingStrategy;
 import com.example.concurrent.config.TimeoutConfig;
 import com.example.concurrent.observability.ObservabilityContext;
+
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -26,36 +29,27 @@ public final class ProcessingConfig<Req, ReqLine, RepLine> {
     private final ConcurrencyConfig concurrency;
     private final TimeoutConfig timeout;
     private final ErrorHandlingStrategy errorHandling;
-    private final ThreadFactory threadFactory;
+    private final Executor executor;
     private final ObservabilityContext observability;
 
     private ProcessingConfig(Builder<Req, ReqLine, RepLine> builder) {
-        this.linesExtractor = Objects.requireNonNull(
-                builder.linesExtractor,
+        this.linesExtractor = Objects.requireNonNull(builder.linesExtractor,
                 "Lines extractor is required");
-        this.partitionExtractor = Objects.requireNonNull(
-                builder.partitionExtractor,
+        this.partitionExtractor = Objects.requireNonNull(builder.partitionExtractor,
                 "Partition extractor is required");
-        this.lineProcessor = Objects.requireNonNull(
-                builder.lineProcessor,
+        this.lineProcessor = Objects.requireNonNull(builder.lineProcessor,
                 "Line processor is required");
-        this.errorMapper = Objects.requireNonNull(
-                builder.errorMapper,
+        this.errorMapper = Objects.requireNonNull(builder.errorMapper,
                 "Error mapper is required");
-        this.concurrency = Objects.requireNonNull(
-                builder.concurrency,
+        this.concurrency = Objects.requireNonNull(builder.concurrency,
                 "Concurrency config is required");
-        this.timeout = Objects.requireNonNull(
-                builder.timeout,
+        this.timeout = Objects.requireNonNull(builder.timeout,
                 "Timeout config is required");
-        this.errorHandling = Objects.requireNonNull(
-                builder.errorHandling,
+        this.errorHandling = Objects.requireNonNull(builder.errorHandling,
                 "Error handling strategy is required");
-        this.threadFactory = Objects.requireNonNull(
-                builder.threadFactory,
-                "Thread factory is required");
-        this.observability = Objects.requireNonNull(
-                builder.observability,
+        this.executor = Objects.requireNonNull(builder.executor,
+                "Executor is required");
+        this.observability = Objects.requireNonNull(builder.observability,
                 "Observability context is required");
     }
 
@@ -92,8 +86,8 @@ public final class ProcessingConfig<Req, ReqLine, RepLine> {
         return errorHandling;
     }
 
-    public ThreadFactory getThreadFactory() {
-        return threadFactory;
+    public Executor getExecutor() {
+        return executor;
     }
 
     public ObservabilityContext getObservability() {
@@ -101,17 +95,21 @@ public final class ProcessingConfig<Req, ReqLine, RepLine> {
     }
 
     public static class Builder<Req, ReqLine, RepLine> {
-
         private Function<Req, ? extends Iterable<ReqLine>> linesExtractor;
         private Function<ReqLine, ?> partitionExtractor;
         private Function<ReqLine, RepLine> lineProcessor;
         private BiFunction<ReqLine, Throwable, RepLine> errorMapper;
         private ConcurrencyConfig concurrency = ConcurrencyConfig.builder().build();
-        private TimeoutConfig timeout = TimeoutConfig.of(
-                Duration.ofSeconds(30));
+        private TimeoutConfig timeout = TimeoutConfig.of(Duration.ofSeconds(30));
         private ErrorHandlingStrategy errorHandling = ErrorHandlingStrategy.CONTINUE;
-        private ThreadFactory threadFactory = Thread.ofVirtual().factory();
+        private Executor executor = createDefaultExecutor();
         private ObservabilityContext observability = ObservabilityContext.disabled();
+
+        private static Executor createDefaultExecutor() {
+            // Create a proper virtual thread executor that starts threads
+            ThreadFactory factory = Thread.ofVirtual().factory();
+            return command -> factory.newThread(command).start();
+        }
 
         /**
          * Sets the function to extract lines from the request.
@@ -159,8 +157,7 @@ public final class ProcessingConfig<Req, ReqLine, RepLine> {
         /**
          * Sets the concurrency configuration.
          */
-        public Builder<Req, ReqLine, RepLine> concurrency(
-                ConcurrencyConfig config) {
+        public Builder<Req, ReqLine, RepLine> concurrency(ConcurrencyConfig config) {
             this.concurrency = config;
             return this;
         }
@@ -184,8 +181,7 @@ public final class ProcessingConfig<Req, ReqLine, RepLine> {
         /**
          * Sets the error handling strategy.
          */
-        public Builder<Req, ReqLine, RepLine> errorHandling(
-                ErrorHandlingStrategy strategy) {
+        public Builder<Req, ReqLine, RepLine> errorHandling(ErrorHandlingStrategy strategy) {
             this.errorHandling = strategy;
             return this;
         }
@@ -193,10 +189,25 @@ public final class ProcessingConfig<Req, ReqLine, RepLine> {
         /**
          * Sets the thread factory to use for creating worker threads.
          * Defaults to virtual threads (Thread.ofVirtual().factory()).
+         *
+         * @deprecated Use {@link #executor(Executor)} instead for better Spring
+         *             integration.
          */
-        public Builder<Req, ReqLine, RepLine> threadFactory(
-                ThreadFactory factory) {
-            this.threadFactory = factory;
+        @Deprecated(since = "1.0", forRemoval = false)
+        public Builder<Req, ReqLine, RepLine> threadFactory(ThreadFactory factory) {
+            this.executor = command -> factory.newThread(command).start();
+            return this;
+        }
+
+        /**
+         * Sets the executor to use for executing tasks.
+         * This can be a Spring TaskExecutor for TaskDecorator support,
+         * or any standard Java Executor.
+         *
+         * Defaults to virtual threads executor.
+         */
+        public Builder<Req, ReqLine, RepLine> executor(Executor executor) {
+            this.executor = executor;
             return this;
         }
 
@@ -204,8 +215,7 @@ public final class ProcessingConfig<Req, ReqLine, RepLine> {
          * Sets the observability context for metrics and tracing.
          * Observability is disabled by default.
          */
-        public Builder<Req, ReqLine, RepLine> observability(
-                ObservabilityContext context) {
+        public Builder<Req, ReqLine, RepLine> observability(ObservabilityContext context) {
             this.observability = context;
             return this;
         }

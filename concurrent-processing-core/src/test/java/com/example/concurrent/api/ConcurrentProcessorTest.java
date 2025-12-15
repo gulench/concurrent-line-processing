@@ -117,8 +117,8 @@ class ConcurrentProcessorTest {
                     try {
                         Thread.sleep(10);
                     } catch (InterruptedException e) {
-                        // TODO Auto-generated catch block
-                        e.printStackTrace();
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
                     }
                     processingCount.decrementAndGet();
                     return new TestReply(line.id(), "SUCCESS");
@@ -191,8 +191,8 @@ class ConcurrentProcessorTest {
                     try {
                         Thread.sleep(10);
                     } catch (InterruptedException e) {
-                        // TODO Auto-generated catch block
-                        e.printStackTrace();
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
                     }
                     return new TestReply(line.id(), "SUCCESS");
                 })
@@ -234,11 +234,12 @@ class ConcurrentProcessorTest {
                 .partitionExtractor(TestLine::partitionKey)
                 .lineProcessor(line -> {
                     try {
+                        // Sleep longer than timeout
                         Thread.sleep(5000);
                     } catch (InterruptedException e) {
-                        // TODO Auto-generated catch block
-                        e.printStackTrace();
-                    } // Sleep longer than timeout
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
                     return new TestReply(line.id(), "SUCCESS");
                 })
                 .errorMapper((line, ex) -> new TestReply(line.id(), "TIMEOUT"))
@@ -256,6 +257,156 @@ class ConcurrentProcessorTest {
         // Then
         assertTrue(result.isTimedOut());
         assertFalse(result.isCompletedSuccessfully());
+        assertEquals(1, result.getReplyLines().size());
+        assertEquals("TIMEOUT", result.getReplyLines().get(0).status());
+    }
+
+    @Test
+    void shouldCollectPartialResultsOnTimeout() {
+        // Given
+        AtomicInteger callCount = new AtomicInteger(0);
+
+        ProcessingConfig<TestRequest, TestLine, TestReply> config = ProcessingConfig
+                .<TestRequest, TestLine, TestReply>builder()
+                .linesExtractor(TestRequest::lines)
+                .partitionExtractor(TestLine::partitionKey)
+                .lineProcessor(line -> {
+                    int count = callCount.incrementAndGet();
+                    if ("slow".equals(line.partitionKey())) {
+                        try {
+                            // Exceeds timeout
+                            Thread.sleep(5000);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                    } else {
+                        try {
+                            // Completes quickly
+                            Thread.sleep(10);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                    }
+                    return new TestReply(line.id(), "SUCCESS");
+                })
+                .errorMapper((line, ex) -> new TestReply(line.id(), "TIMEOUT"))
+                .timeout(Duration.ofMillis(200))
+                .build();
+
+        processor = ConcurrentProcessor.create(config);
+
+        TestRequest request = new TestRequest(List.of(
+                new TestLine("1", "fast"), // Should complete
+                new TestLine("2", "slow"), // Will timeout
+                new TestLine("3", "fast"), // Should complete
+                new TestLine("4", "slow2") // Will timeout
+        ));
+
+        // When
+        ProcessingResult<TestReply> result = processor.process(request);
+
+        // Then
+        assertTrue(result.isTimedOut(), "Should be marked as timed out");
+        assertFalse(result.isCompletedSuccessfully(), "Should not be fully successful");
+
+        // Should have all 4 lines in response (partial + timeout)
+        assertEquals(4, result.getReplyLines().size(), "Should have reply for all lines");
+
+        ProcessingResult.ProcessingMetrics metrics = result.getMetrics();
+        assertEquals(4, metrics.getTotalLines(), "Total lines");
+
+        // At least some should succeed (the fast ones)
+        assertTrue(metrics.getSuccessfulLines() > 0,
+                "Some lines should complete successfully");
+
+        // Some should timeout (the slow ones)
+        assertTrue(metrics.getTimedOutLines() > 0,
+                "Some lines should timeout");
+
+        // Verify order is preserved
+        assertEquals("1", result.getReplyLines().get(0).id());
+        assertEquals("2", result.getReplyLines().get(1).id());
+        assertEquals("3", result.getReplyLines().get(2).id());
+        assertEquals("4", result.getReplyLines().get(3).id());
+    }
+
+    @Test
+    void shouldWaitConcurrentlyNotSequentially() {
+        // Given
+        ProcessingConfig<TestRequest, TestLine, TestReply> config = ProcessingConfig
+                .<TestRequest, TestLine, TestReply>builder()
+                .linesExtractor(TestRequest::lines)
+                .partitionExtractor(TestLine::partitionKey)
+                .lineProcessor(line -> {
+                    try {
+                        // Each partition takes 100ms
+                        Thread.sleep(100);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                    return new TestReply(line.id(), "SUCCESS");
+                })
+                .errorMapper((line, ex) -> new TestReply(line.id(), "ERROR"))
+                .concurrency(ConcurrencyConfig.builder()
+                        .systemLevel(10)
+                        .requestLevel(10)
+                        .build())
+                .build();
+
+        processor = ConcurrentProcessor.create(config);
+
+        // Create 5 partitions, each with one line
+        TestRequest request = new TestRequest(
+                IntStream.range(0, 5)
+                        .mapToObj(i -> new TestLine(String.valueOf(i), "P" + i))
+                        .toList());
+
+        // When
+        long start = System.currentTimeMillis();
+        ProcessingResult<TestReply> result = processor.process(request);
+        long duration = System.currentTimeMillis() - start;
+
+        // Then
+        assertTrue(result.isCompletedSuccessfully());
+        assertEquals(5, result.getReplyLines().size());
+
+        // If sequential: would take 5 * 100ms = 500ms
+        // If concurrent: should take ~100ms (all run in parallel)
+        assertTrue(duration < 300,
+                "Should complete in ~100ms (concurrent), not 500ms (sequential). Actual: " + duration + "ms");
+    }
+
+    @Test
+    void shouldWorkWithDefaultExecutor() {
+        // Given - using completely default config
+        ProcessingConfig<TestRequest, TestLine, TestReply> config = ProcessingConfig
+                .<TestRequest, TestLine, TestReply>builder()
+                .linesExtractor(TestRequest::lines)
+                .partitionExtractor(TestLine::partitionKey)
+                .lineProcessor(line -> new TestReply(line.id(), "SUCCESS"))
+                .errorMapper((line, ex) -> new TestReply(line.id(), "ERROR"))
+                .build();
+
+        processor = ConcurrentProcessor.create(config);
+
+        TestRequest request = new TestRequest(List.of(
+                new TestLine("1", "A"),
+                new TestLine("2", "B"),
+                new TestLine("3", "C")));
+
+        // When
+        ProcessingResult<TestReply> result = processor.process(request);
+
+        // Then - should complete successfully with default executor
+        assertTrue(result.isCompletedSuccessfully(),
+                "Default executor should work properly");
+        assertEquals(3, result.getReplyLines().size());
+        assertEquals("SUCCESS", result.getReplyLines().get(0).status());
+        assertEquals("SUCCESS", result.getReplyLines().get(1).status());
+        assertEquals("SUCCESS", result.getReplyLines().get(2).status());
     }
 
     @Test
@@ -323,8 +474,8 @@ class ConcurrentProcessorTest {
                     try {
                         Thread.sleep(100);
                     } catch (InterruptedException e) {
-                        // TODO Auto-generated catch block
-                        e.printStackTrace();
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
                     }
                     concurrentPartitions.decrementAndGet();
                     return new TestReply(line.id(), "SUCCESS");
